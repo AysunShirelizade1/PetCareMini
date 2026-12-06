@@ -15,22 +15,25 @@ using Serilog;
 using System.Text;
 
 //  Configure Serilog from appsettings.json
-Log.Logger = new LoggerConfiguration()
-    .ReadFrom.Configuration(new ConfigurationBuilder()
-        .AddJsonFile("appsettings.json")
-        .Build())
-    .CreateLogger();
+//Log.Logger = new LoggerConfiguration()
+//    .ReadFrom.Configuration(new ConfigurationBuilder()
+//        .AddJsonFile("appsettings.json")
+//        .Build())
+//    .CreateLogger();
+
 
 var builder = WebApplication.CreateBuilder(args);
 
 //  Use Serilog instead of default logger
-builder.Host.UseSerilog();
+//  Serilog is a structured logging library that allows you to
+//  log events in a structured format,
+//  making it easier to analyze and query logs.
+builder.Host.UseSerilog((ctx, cfg) => cfg.ReadFrom.Configuration(ctx.Configuration));
 
 AppContext.SetSwitch("Npgsql.EnableLegacyTimestampBehavior", true);
 builder.Services.AddControllers();
 builder.Services.AddPersistenceServices(builder.Configuration);
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddPersistenceServices(builder.Configuration);
 builder.Services.AddInfrastructureServices(builder.Configuration);
 // SignalR
 builder.Services.AddSignalR();
@@ -65,12 +68,19 @@ builder.Services.AddSwaggerGen(options =>
         }
     });
 });
-
+//  JWT Authentication
+var jwtKey = builder.Configuration["Jwt:Key"]
+    ?? throw new InvalidOperationException("JWT key is not configured");
+if (jwtKey.Length < 32)
+{
+    throw new InvalidOperationException("JWT key must be at least 32 characters long");
+}
 builder.Services.AddAuthentication(options =>
 {
     options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
     options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
 })
+
 .AddJwtBearer(options =>
 {
     options.TokenValidationParameters = new TokenValidationParameters
@@ -82,10 +92,26 @@ builder.Services.AddAuthentication(options =>
         ValidIssuer = builder.Configuration["Jwt:Issuer"],
         ValidAudience = builder.Configuration["Jwt:Audience"],
         IssuerSigningKey = new SymmetricSecurityKey(
-            Encoding.UTF8.GetBytes(builder.Configuration["Jwt:Key"]!)
+            Encoding.UTF8.GetBytes(builder.Configuration["Jwt:Key"]!) //IF value is null , throw an exception
         )
     };
+    // SignalR üçün JWT tokeni query string-dən oxumaq
+    options.Events = new JwtBearerEvents
+    {
+        OnMessageReceived = context =>
+        {
+            var accessToken = context.Request.Query["access_token"];
+            if (!string.IsNullOrEmpty(accessToken) &&
+                context.HttpContext.Request.Path.StartsWithSegments("/hubs"))
+            {
+                context.Token = accessToken;
+            }
+            return Task.CompletedTask;
+        }
+    };
 });
+
+
 
 builder.Services.AddAuthorization();
 builder.Services.AddCors(options =>
@@ -93,9 +119,11 @@ builder.Services.AddCors(options =>
     options.AddPolicy("AllowAll", policy =>
     {
         policy
-            .AllowAnyOrigin()
+            //.AllowAnyOrigin()
+            .WithOrigins("http://localhost:5173", "http://localhost:5174")//  Vue.js frontend URL-ləri
             .AllowAnyHeader()
-            .AllowAnyMethod();
+            .AllowAnyMethod()
+            .AllowCredentials();
     });
 });
 
@@ -110,18 +138,20 @@ if (app.Environment.IsDevelopment())
         options.RoutePrefix = string.Empty;
     }); 
 }
-
-app.MapHub<NotificationHub>("/hubs/notifications");
+//  Log every HTTP request automatically
+//Middeware-lərdən əvvəl SerilogRequestLogging istifadə olunur ki,
+//hər bir HTTP sorğusu avtomatik olaraq loglansın.
+//Bu, tətbiqin fəaliyyətini izləmək və problemləri diaqnoz etmək üçün faydalıdır.
+app.UseSerilogRequestLogging();
 app.UseMiddleware<PetCareMini.WebApi.Middlewares.ExceptionMiddleware>();
+app.UseHttpsRedirection();
 app.UseRouting();
 app.UseCors("AllowAll");
 app.UseAuthentication();
 app.UseAuthorization();
-
-//  Log every HTTP request automatically
-app.UseSerilogRequestLogging();
-
 app.MapControllers();
+app.MapHub<NotificationHub>("/hubs/notifications");
+
 
 // Seed Data
 using (var scope = app.Services.CreateScope())
